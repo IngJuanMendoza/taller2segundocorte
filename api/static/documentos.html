@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PepiCloud · Documentos</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main>
+  <h1>Documentos clínicos</h1>
+  <p class="sub">Interfaz 2 · Subir documentos a un paciente. Cada archivo se cifra (AES-256-GCM + KMS), se escribe en paralelo en los 2 nodos operativos y el worker lo respalda en el nodo de backup.</p>
+  <div class="grid">
+    <div>
+      <div class="card">
+        <h2>Paciente</h2>
+        <select id="persona"></select>
+        <div id="persona-info" class="meta" style="margin-top:8px;color:var(--muted);font-size:13px"></div>
+      </div>
+      <form class="card" id="form-doc" style="margin-top:20px">
+        <h2>Subir documento</h2>
+        <label>Tipo de documento médico</label><select name="tipo_documento_id" id="tipo" required></select>
+        <label>Título</label><input name="titulo" required maxlength="200" placeholder="Ej. Resultado hemograma">
+        <label>Fecha del documento</label><input name="fecha_documento" type="date">
+        <label>Descripción</label><textarea name="descripcion"></textarea>
+        <label>Archivo (PDF, imagen, texto…)</label><input name="archivo" type="file" required>
+        <div style="margin-top:16px"><button type="submit" id="btn-subir">Cifrar y almacenar</button></div>
+      </form>
+    </div>
+    <div class="card">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
+        <h2 style="margin:0;flex:1">Documentos del paciente</h2>
+        <button class="sec chico" id="btn-recargar">Recargar</button>
+      </div>
+      <div id="docs"><div class="vacio">Seleccione un paciente</div></div>
+      <h2 style="margin-top:18px">Resultado / evidencia</h2>
+      <pre class="salida" id="salida">Aquí se muestran las respuestas del sistema (servido desde, capas que rechazan, bytes cifrados…)</pre>
+    </div>
+  </div>
+</main>
+<script src="/app.js"></script>
+<script>
+encabezado("documentos");
+const params = new URLSearchParams(location.search);
+let personas = [];
+
+function mostrar(obj) { $("#salida").textContent = typeof obj === "string" ? obj : JSON.stringify(obj, null, 2); }
+function cuentaRegresiva(seg) { if (seg <= 0) return "vencida"; const m = Math.floor(seg / 60), s = seg % 60; return `${m}m ${String(s).padStart(2, "0")}s`; }
+
+async function iniciar() {
+  const [ps, tipos] = await Promise.all([api("/api/personas?limite=500"), api("/api/tipos-documento")]);
+  personas = ps;
+  $("#tipo").innerHTML = tipos.map(t => `<option value="${t.id}">${esc(t.codigo)} · ${esc(t.nombre)}</option>`).join("");
+  $("#persona").innerHTML = `<option value="">— Seleccione —</option>` +
+    ps.map(p => `<option value="${p.id}">${esc(p.tipo_identificacion)} ${esc(p.numero_identificacion)} · ${esc(p.nombres)} ${esc(p.apellidos)}</option>`).join("");
+  if (params.get("persona")) $("#persona").value = params.get("persona");
+  cambiarPersona();
+}
+
+function cambiarPersona() {
+  const id = $("#persona").value;
+  const p = personas.find(x => x.id === id);
+  $("#persona-info").innerHTML = p ? `ID: <span class="mono">${esc(p.id)}</span>` : "";
+  $("#btn-subir").disabled = !id;
+  if (id) history.replaceState(null, "", "?persona=" + id);
+  cargarDocs();
+}
+
+let docsCache = [];
+async function cargarDocs() {
+  const id = $("#persona").value;
+  if (!id) { $("#docs").innerHTML = `<div class="vacio">Seleccione un paciente</div>`; return; }
+  docsCache = await api(`/api/personas/${id}/documentos`);
+  pintar();
+}
+
+function pintar() {
+  $("#docs").innerHTML = docsCache.map(d => `
+    <div class="doc" data-id="${d.id}">
+      <div class="cab">
+        <div><div class="titulo">${esc(d.titulo)}</div>
+          <div class="meta">${esc(d.tipo_codigo)} · ${esc(d.tipo_nombre)} · ${esc(d.nombre_archivo)} · ${bytes(d.tamano_bytes)} · ${fecha(d.creado_en)}</div></div>
+        <div>${d.retencion_activa
+            ? `<span class="badge b-info" data-ret="${d.segundos_retencion_restantes}">🔒 Inmutable · ${cuentaRegresiva(d.segundos_retencion_restantes)}</span>`
+            : `<span class="badge b-gris">Retención cumplida</span>`}</div>
+      </div>
+      <div style="margin-top:8px">${d.copias.map(badgeCopia).join("")}</div>
+      <div class="meta mono" style="margin-top:6px">s3://…/${esc(d.clave_objeto)}</div>
+      <div class="acciones">
+        <button class="chico" data-acc="descargar">Descargar</button>
+        <button class="chico sec" data-acc="desde" data-ub="SECUNDARIA">Leer solo SECUNDARIA</button>
+        <button class="chico sec" data-acc="desde" data-ub="BACKUP">Leer solo BACKUP</button>
+        <button class="chico sec" data-acc="cifrado">Ver cifrado en reposo</button>
+        <button class="chico sec" data-acc="verificar">Verificar / reparar copias</button>
+        <button class="chico sec" data-acc="modificar">Intentar modificar</button>
+        <button class="chico peligro" data-acc="eliminar">Eliminar</button>
+        <button class="chico peligro" data-acc="eliminar-forzado" title="Salta la validación de la API para mostrar que la BD y S3 también rechazan">Eliminar (forzar capas)</button>
+      </div>
+    </div>`).join("") || `<div class="vacio">El paciente no tiene documentos</div>`;
+}
+
+// cuenta regresiva en vivo
+setInterval(() => {
+  document.querySelectorAll("[data-ret]").forEach(el => {
+    const s = Math.max(0, Number(el.dataset.ret) - 1); el.dataset.ret = s;
+    el.textContent = s > 0 ? `🔒 Inmutable · ${cuentaRegresiva(s)}` : "Retención cumplida";
+    if (s === 0) el.className = "badge b-gris";
+  });
+}, 1000);
+
+async function descargar(id, ubicacion) {
+  const url = `/api/documentos/${id}/descargar` + (ubicacion ? `?ubicacion=${ubicacion}` : "");
+  const r = await fetch(url);
+  if (!r.ok) { const e = await r.json().catch(() => ({})); mostrar(e); toast(e.error || "Error al descargar", "bad"); return; }
+  const desde = r.headers.get("X-PepiCloud-Servido-Desde"), intentos = r.headers.get("X-PepiCloud-Intentos");
+  const blob = await r.blob();
+  const nombre = decodeURIComponent((r.headers.get("Content-Disposition") || "").split("''")[1] || "documento");
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = nombre; a.click();
+  mostrar({ resultado: "Documento recuperado y descifrado", servido_desde: desde, intentos, sha256_verificado: r.headers.get("X-PepiCloud-SHA256"), tamano: blob.size });
+  toast(`Documento servido desde la copia ${desde}`, desde === "PRIMARIA" ? "ok" : "warn");
+}
+
+$("#docs").addEventListener("click", async (ev) => {
+  const b = ev.target.closest("button[data-acc]"); if (!b) return;
+  const id = b.closest(".doc").dataset.id, acc = b.dataset.acc;
+  b.disabled = true;
+  try {
+    if (acc === "descargar") await descargar(id);
+    if (acc === "desde") await descargar(id, b.dataset.ub);
+    if (acc === "cifrado") mostrar(await api(`/api/documentos/${id}/evidencia-cifrado`));
+    if (acc === "verificar") { const r = await api(`/api/documentos/${id}/verificar`, { method: "POST" }); mostrar(r.reporte); toast("Verificación completada", "ok"); await cargarDocs(); }
+    if (acc === "modificar") {
+      const fd = new FormData(); fd.append("archivo", new Blob(["contenido alterado"]), "alterado.txt");
+      await api(`/api/documentos/${id}/archivo?probar_capas=true`, { method: "PUT", body: fd });
+    }
+    if (acc === "eliminar" || acc === "eliminar-forzado") {
+      const r = await api(`/api/documentos/${id}` + (acc === "eliminar-forzado" ? "?omitir_validacion_app=true" : ""), { method: "DELETE" });
+      mostrar(r); toast(r.mensaje, "ok"); await cargarDocs();
+    }
+  } catch (e) {
+    mostrar(e.cuerpo || e.message);
+    toast(e.message, e.status === 423 || e.status === 409 ? "warn" : "bad");
+  } finally { b.disabled = false; }
+});
+
+$("#form-doc").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const id = $("#persona").value; if (!id) return;
+  const fd = new FormData(ev.target);
+  if (!fd.get("fecha_documento")) fd.delete("fecha_documento");
+  $("#btn-subir").disabled = true;
+  try {
+    const d = await api(`/api/personas/${id}/documentos`, { method: "POST", body: fd });
+    mostrar(d); toast("Documento cifrado y almacenado en 2 copias activas", "ok");
+    ev.target.reset(); await cargarDocs();
+  } catch (e) { mostrar(e.cuerpo || e.message); toast(e.message, "bad"); }
+  finally { $("#btn-subir").disabled = false; }
+});
+$("#persona").addEventListener("change", cambiarPersona);
+$("#btn-recargar").onclick = cargarDocs;
+setInterval(() => { if ($("#persona").value) cargarDocs(); }, 15000);
+iniciar();
+</script>
+</body>
+</html>

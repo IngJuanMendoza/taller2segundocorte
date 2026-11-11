@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PepiCloud · Pacientes</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main>
+  <h1>Pacientes</h1>
+  <p class="sub">Interfaz 1 · Registro de personas. Cada paciente se identifica de forma única (UUID interno + tipo y número de identificación).</p>
+  <div class="grid">
+    <form class="card" id="form-persona">
+      <h2>Crear paciente</h2>
+      <div class="fila">
+        <div><label>Tipo de identificación</label>
+          <select name="tipo_identificacion" required>
+            <option value="CC">CC · Cédula de ciudadanía</option><option value="TI">TI · Tarjeta de identidad</option>
+            <option value="CE">CE · Cédula de extranjería</option><option value="PA">PA · Pasaporte</option>
+            <option value="RC">RC · Registro civil</option>
+          </select></div>
+        <div><label>Número</label><input name="numero_identificacion" required pattern="[A-Za-z0-9-]{3,20}"></div>
+      </div>
+      <label>Nombres</label><input name="nombres" required maxlength="100">
+      <label>Apellidos</label><input name="apellidos" required maxlength="100">
+      <div class="fila">
+        <div><label>Fecha de nacimiento</label><input name="fecha_nacimiento" type="date"></div>
+        <div><label>Sexo</label><select name="sexo"><option value="">—</option><option value="F">F</option><option value="M">M</option><option value="I">Indeterminado</option></select></div>
+      </div>
+      <div class="fila">
+        <div><label>Teléfono</label><input name="telefono" maxlength="20"></div>
+        <div><label>Correo</label><input name="correo" type="email"></div>
+      </div>
+      <div style="margin-top:16px"><button type="submit">Guardar paciente</button></div>
+    </form>
+
+    <div class="card">
+      <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px">
+        <h2 style="margin:0;flex:1">Pacientes registrados</h2>
+        <input id="buscar" placeholder="Buscar por nombre o número" style="max-width:260px">
+      </div>
+      <table>
+        <thead><tr><th>Identificación</th><th>Nombre</th><th>Nacimiento</th><th>Docs</th><th></th></tr></thead>
+        <tbody id="tabla"></tbody>
+      </table>
+    </div>
+  </div>
+</main>
+<script src="/app.js"></script>
+<script>
+encabezado("pacientes");
+async function cargar() {
+  const q = $("#buscar").value.trim();
+  const filas = await api("/api/personas" + (q ? "?q=" + encodeURIComponent(q) : ""));
+  $("#tabla").innerHTML = filas.map(p => `<tr>
+      <td><b>${esc(p.tipo_identificacion)}</b> ${esc(p.numero_identificacion)}<div class="mono" style="color:#94a3b8">${esc(p.id)}</div></td>
+      <td>${esc(p.nombres)} ${esc(p.apellidos)}</td><td>${esc(p.fecha_nacimiento || "—")}</td>
+      <td><span class="badge b-info">${p.documentos}</span></td>
+      <td><a class="btn" style="padding:4px 10px;font-size:13px" href="/documentos.html?persona=${p.id}">Documentos →</a></td></tr>`).join("")
+    || `<tr><td colspan=5 class="vacio">Aún no hay pacientes</td></tr>`;
+}
+$("#form-persona").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const datos = Object.fromEntries(new FormData(ev.target));
+  for (const k of Object.keys(datos)) if (datos[k] === "") delete datos[k];
+  try {
+    const p = await api("/api/personas", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(datos) });
+    toast(`Paciente creado: ${p.nombres} ${p.apellidos}`, "ok");
+    ev.target.reset(); cargar();
+  } catch (e) { toast(e.message, "bad"); }
+});
+let tmr; $("#buscar").addEventListener("input", () => { clearTimeout(tmr); tmr = setTimeout(cargar, 250); });
+cargar();
+</script>
+</body>
+</html>

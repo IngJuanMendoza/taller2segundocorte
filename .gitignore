@@ -1,0 +1,7 @@
+# Nunca versionar credenciales ni llaves
+secrets/*
+!secrets/LEEME.md
+.env
+__pycache__/
+*.pyc
+evidencias/

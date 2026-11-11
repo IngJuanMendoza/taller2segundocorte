@@ -1,0 +1,10 @@
+**/__pycache__
+**/*.pyc
+.env
+*.env
+secrets
+**/*.txt
+!requirements.txt
+**/*.ini
+**/*.pem
+**/*.key

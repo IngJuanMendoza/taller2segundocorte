@@ -1,0 +1,234 @@
+# =============================================================================
+#  PepiCloud - Prototipo de gestion documental clinica (Taller Practico #2)
+#  Despliegue on-premise con Docker Compose + PostgreSQL + LocalStack
+#
+#  Componentes:
+#    db               PostgreSQL 17 (metadatos: personas, tipos, documentos, copias)
+#    kms              LocalStack (KMS)  -> llave maestra para cifrado en reposo
+#    s3-primaria      LocalStack (S3)   -> copia operativa A  (activo)
+#    s3-secundaria    LocalStack (S3)   -> copia operativa B  (activo)
+#    s3-backup        LocalStack (S3)   -> backup documental independiente
+#    api              FastAPI + interfaz web (pacientes / documentos)
+#    worker-backup    Proceso independiente: backup documental + verificacion/reparacion
+#    db-backup        Backups de PostgreSQL: completo inicial + incrementales (PG17)
+#    db-restore       (perfil "restore") Instancia de prueba de restauracion
+#
+#  Las credenciales NO estan en el codigo ni en las imagenes: se generan con
+#  scripts/generar-secretos.sh y se montan como Docker secrets en /run/secrets.
+# =============================================================================
+
+name: pepicloud
+
+x-localstack-base: &localstack-base
+  image: localstack/localstack:4.14   # ultima version comunitaria que no exige auth token
+  restart: unless-stopped
+  environment: &localstack-env
+    EAGER_SERVICE_LOADING: "1"
+    DISABLE_EVENTS: "1"
+    SKIP_SSL_CERT_DOWNLOAD: "1"
+    DNS_ADDRESS: "0"
+    AWS_DEFAULT_REGION: us-east-1
+  healthcheck:
+    test: ["CMD-SHELL", "curl -s http://localhost:4566/_localstack/init/ready | grep -q '\"completed\": true'"]
+    interval: 5s
+    timeout: 5s
+    retries: 30
+    start_period: 10s
+  networks: [pepinet]
+
+services:
+  # ---------------------------------------------------------------- BASE DE DATOS
+  db:
+    image: postgres:17
+    container_name: pepi-db
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - summarize_wal=on          # requerido para backups incrementales (PG17)
+      - -c
+      - max_wal_senders=10
+      - -c
+      - wal_keep_size=256MB
+    environment:
+      POSTGRES_DB: pepicloud
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_superuser_password
+    secrets:
+      - db_superuser_password
+      - db_app_password
+      - db_replication_password
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d pepicloud"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks: [pepinet]
+
+  # ------------------------------------------------------------ SERVICIOS LOCALSTACK
+  kms:
+    <<: *localstack-base
+    container_name: pepi-kms
+    environment:
+      <<: *localstack-env
+      SERVICES: kms
+      PEPI_KMS_KEY_ID: ${KMS_KEY_ID:-7c0e2d5a-3f1b-4b6e-9a51-2f6d8c1e0a01}
+      PEPI_KMS_ALIAS: ${KMS_KEY_ALIAS:-alias/pepicloud-documentos}
+    secrets:
+      - kms_key_material
+    volumes:
+      - ./localstack/init-kms:/etc/localstack/init/ready.d:ro
+
+  s3-primaria:
+    <<: *localstack-base
+    container_name: pepi-s3-primaria
+    environment:
+      <<: *localstack-env
+      SERVICES: s3
+      PEPI_BUCKET: pepicloud-docs-primaria
+    volumes:
+      - ./localstack/init-s3:/etc/localstack/init/ready.d:ro
+
+  s3-secundaria:
+    <<: *localstack-base
+    container_name: pepi-s3-secundaria
+    environment:
+      <<: *localstack-env
+      SERVICES: s3
+      PEPI_BUCKET: pepicloud-docs-secundaria
+    volumes:
+      - ./localstack/init-s3:/etc/localstack/init/ready.d:ro
+
+  s3-backup:
+    <<: *localstack-base
+    container_name: pepi-s3-backup
+    environment:
+      <<: *localstack-env
+      SERVICES: s3
+      PEPI_BUCKET: pepicloud-backup-documental
+    volumes:
+      - ./localstack/init-s3:/etc/localstack/init/ready.d:ro
+
+  # --------------------------------------------------------------------- APLICACION
+  api:
+    build: ./api
+    image: pepicloud-api:1.0
+    container_name: pepi-api
+    restart: unless-stopped
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "${API_PORT:-8080}:8000"
+    environment: &app-env
+      DB_HOST: db
+      DB_NAME: pepicloud
+      DB_USER: pepicloud_app
+      DB_PASSWORD_FILE: /run/secrets/db_app_password
+      AWS_SHARED_CREDENTIALS_FILE: /run/secrets/aws_credentials
+      AWS_CONFIG_FILE: /dev/null
+      KMS_ENDPOINT: http://kms:4566
+      KMS_KEY_ALIAS: ${KMS_KEY_ALIAS:-alias/pepicloud-documentos}
+      ADMIN_TOKEN_FILE: /run/secrets/admin_token
+      RETENCION_MINUTOS: ${RETENCION_MINUTOS:-30}
+      QUORUM_ESCRITURA: ${QUORUM_ESCRITURA:-2}
+      ESTRATEGIA_LECTURA: ${ESTRATEGIA_LECTURA:-primaria-primero}
+      MAX_TAMANO_MB: ${MAX_TAMANO_MB:-20}
+    secrets: &app-secrets
+      - db_app_password
+      - aws_credentials
+      - admin_token
+    depends_on: &app-deps
+      db:
+        condition: service_healthy
+      kms:
+        condition: service_healthy
+      s3-primaria:
+        condition: service_healthy
+      s3-secundaria:
+        condition: service_healthy
+      s3-backup:
+        condition: service_healthy
+    networks: [pepinet]
+
+  worker-backup:
+    image: pepicloud-api:1.0
+    container_name: pepi-worker-backup
+    restart: unless-stopped
+    command: ["python", "-m", "app.worker"]
+    environment:
+      <<: *app-env
+      WORKER_INTERVALO_SEG: ${WORKER_INTERVALO_SEG:-10}
+      VERIFICACION_INTERVALO_SEG: ${VERIFICACION_INTERVALO_SEG:-30}
+      AUTO_REPARAR: ${AUTO_REPARAR:-true}
+    secrets: *app-secrets
+    depends_on:
+      <<: *app-deps
+      api:
+        condition: service_started
+    networks: [pepinet]
+
+  # ------------------------------------------------------ RESPALDO DE BASE DE DATOS
+  db-backup:
+    image: postgres:17
+    container_name: pepi-db-backup
+    restart: unless-stopped
+    entrypoint: ["bash", "/scripts/entrypoint-backup.sh"]
+    environment:
+      PGHOST: db
+      PGUSER: replicador
+      PG_PASSWORD_FILE: /run/secrets/db_replication_password
+      BACKUP_DIR: /backups/pg
+      BACKUP_INTERVALO_SEG: ${BACKUP_INTERVALO_SEG:-600}
+    secrets:
+      - db_replication_password
+    volumes:
+      - pg_backups:/backups              # volumen distinto al de la BD en operacion
+      - ./db-backup:/scripts:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [pepinet]
+
+  db-restore:
+    image: postgres:17
+    container_name: pepi-db-restore
+    profiles: ["restore"]
+    entrypoint: ["bash", "/scripts/restaurar.sh"]
+    environment:
+      PGDATA: /var/lib/postgresql/data/pgdata
+      BACKUP_DIR: /backups/pg
+      RESTAURAR_CADENA: ${RESTAURAR_CADENA:-}
+      RESTAURAR_HASTA: ${RESTAURAR_HASTA:-}
+    volumes:
+      - pg_backups:/backups:ro
+      - pg_restore_data:/var/lib/postgresql/data
+      - ./db-backup:/scripts:ro
+    networks: [pepinet]
+
+# ------------------------------------------------------------------------- SECRETOS
+secrets:
+  db_superuser_password:
+    file: ./secrets/db_superuser_password.txt
+  db_app_password:
+    file: ./secrets/db_app_password.txt
+  db_replication_password:
+    file: ./secrets/db_replication_password.txt
+  kms_key_material:
+    file: ./secrets/kms_key_material.txt
+  aws_credentials:
+    file: ./secrets/aws_credentials.ini
+  admin_token:
+    file: ./secrets/admin_token.txt
+
+volumes:
+  pg_data:
+  pg_backups:
+  pg_restore_data:
+
+networks:
+  pepinet:
+    name: pepinet

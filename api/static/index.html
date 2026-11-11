@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PepiCloud · Estado del sistema</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main>
+  <h1>Estado del sistema</h1>
+  <p class="sub">Prototipo distribuido de gestión documental clínica: 2 copias operativas activo-activo + 1 backup documental independiente, cifrado en reposo con KMS e inmutabilidad (Object Lock).</p>
+
+  <div class="kpis" id="kpis"></div>
+
+  <div class="grid" style="grid-template-columns:1fr 1fr">
+    <div class="card">
+      <h2>Nodos de almacenamiento</h2>
+      <table><thead><tr><th>Ubicación</th><th>Rol</th><th>Bucket</th><th>Estado</th></tr></thead><tbody id="nodos"></tbody></table>
+      <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap">
+        <button id="btn-verificar">Verificar y reparar todas las copias</button>
+      </div>
+      <pre class="salida" id="salida-verif" style="display:none"></pre>
+    </div>
+    <div class="card">
+      <h2>Estado de las copias (documentos activos)</h2>
+      <table><thead><tr><th>Ubicación</th><th>Estado</th><th>Copias</th></tr></thead><tbody id="copias"></tbody></table>
+      <p class="sub" style="margin-top:12px" id="config"></p>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:20px">
+    <h2>Auditoría reciente</h2>
+    <table><thead><tr><th>Fecha</th><th>Acción</th><th>Resultado</th><th>Actor</th><th>Detalle</th></tr></thead><tbody id="auditoria"></tbody></table>
+  </div>
+</main>
+<script src="/app.js"></script>
+<script>
+encabezado("inicio");
+document.addEventListener("estado", (ev) => {
+  const s = ev.detail;
+  $("#nodos").innerHTML = (s.almacenamiento || []).map(u => `<tr><td><b>${esc(u.codigo)}</b><div class="mono">${esc(u.endpoint)}</div></td>
+     <td>${esc(u.rol)}</td><td class="mono">${esc(u.bucket)}</td>
+     <td><span class="badge ${u.estado === "ARRIBA" ? "b-ok" : "b-bad"}">${esc(u.estado)}</span></td></tr>`).join("");
+  $("#copias").innerHTML = (s.copias || []).map(c => `<tr><td>${esc(c.codigo)}</td><td>${badgeCopia({ ...c, ubicacion: c.codigo, rol: "" })}</td><td>${c.n}</td></tr>`).join("")
+     || `<tr><td colspan=3 class="vacio">Sin documentos</td></tr>`;
+  if (s.config) $("#config").textContent = `Retención: ${s.config.retencion_minutos} min · Quórum de escritura: ${s.config.quorum_escritura} copias · Lectura: ${s.config.estrategia_lectura}`;
+});
+async function cargar() {
+  const [personas, aud] = await Promise.all([api("/api/personas?limite=500"), api("/api/auditoria?limite=25")]);
+  const docs = personas.reduce((a, p) => a + Number(p.documentos), 0);
+  const rech = aud.filter(a => a.resultado === "RECHAZADO").length;
+  $("#kpis").innerHTML = `
+    <div class="card kpi"><div class="n">${personas.length}</div><div class="l">Pacientes</div></div>
+    <div class="card kpi"><div class="n">${docs}</div><div class="l">Documentos activos</div></div>
+    <div class="card kpi"><div class="n">3</div><div class="l">Copias por documento (2 activas + backup)</div></div>
+    <div class="card kpi"><div class="n">${rech}</div><div class="l">Operaciones rechazadas (últimas 25)</div></div>`;
+  $("#auditoria").innerHTML = aud.map(a => `<tr><td>${fecha(a.ocurrido_en)}</td><td>${esc(a.accion)}</td>
+     <td><span class="badge ${a.resultado === "OK" ? "b-ok" : a.resultado === "RECHAZADO" ? "b-warn" : "b-bad"}">${esc(a.resultado)}</span></td>
+     <td>${esc(a.actor || "")}</td><td class="mono">${esc(JSON.stringify(a.detalle).slice(0, 220))}</td></tr>`).join("")
+     || `<tr><td colspan=5 class="vacio">Sin eventos</td></tr>`;
+}
+$("#btn-verificar").onclick = async () => {
+  const out = $("#salida-verif");
+  out.style.display = "block"; out.textContent = "Verificando…";
+  try {
+    const r = await api("/api/mantenimiento/verificar-todo", { method: "POST" });
+    out.textContent = JSON.stringify(r, null, 2);
+    toast(`Verificados ${r.documentos} documentos`, "ok");
+    cargar(); refrescarEstado();
+  } catch (e) { out.textContent = e.message; toast(e.message, "bad"); }
+};
+cargar(); setInterval(cargar, 10000);
+</script>
+</body>
+</html>
